@@ -3,12 +3,13 @@ Lab 12 - Data Pipeline Automation
 =================================
 The Practice 10 script, split into tasks and run by Airflow on a schedule.
 
-    check_source_files >> extract_load >> dbt_run >> dbt_test >> report
+    check_source_files >> extract_load >> dbt_run >> dbt_test >> report >> export_monthly_revenue
 
   E + L : scripts/extract_load.py   (CSV  -> DuckDB raw.*)
   T     : dbt run                   (raw  -> staging.* -> dw.* star schema)
   QC    : dbt test                  (replaces the hand-written qc = {...} checks)
   Report: print the monthly revenue table into the task log
+  Export: write the monthly revenue mart to data/export/monthly_revenue.csv
 """
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ default_args = {
 
 @dag(
     dag_id="retail_pipeline",
-    description="CSV -> DuckDB -> dbt star schema -> tests -> report",
+    description="CSV -> DuckDB -> dbt star schema -> tests -> report -> export",
     schedule="@daily",                     # cron: 0 0 * * *
     start_date=pendulum.datetime(2026, 1, 1, tz="Asia/Jakarta"),
     catchup=False,                         # don't run all the missed days since start_date
@@ -96,8 +97,32 @@ def retail_pipeline():
         finally:
             con.close()
 
+    @task
+    def export_monthly_revenue() -> None:
+        import csv
+
+        import duckdb
+
+        export_path = LAB_HOME / "data" / "export" / "monthly_revenue.csv"
+        export_path.parent.mkdir(parents=True, exist_ok=True)
+        con = duckdb.connect(str(DB_PATH), read_only=True)
+        try:
+            rows = con.execute("""
+                SELECT ym, category, product_name, units_sold, revenue
+                FROM dw.mart_monthly_revenue
+                ORDER BY ym, category, product_name
+            """).fetchall()
+            # Overwrite the snapshot on every run, including task retries.
+            with export_path.open("w", newline="", encoding="utf-8") as output:
+                writer = csv.writer(output)
+                writer.writerow(["ym", "category", "product_name", "units_sold", "revenue"])
+                writer.writerows(rows)
+            print(f"Exported {len(rows)} rows to {export_path}")
+        finally:
+            con.close()
+
     loaded = extract_load(check_source_files())
-    loaded >> dbt_run >> dbt_test >> report()
+    loaded >> dbt_run >> dbt_test >> report() >> export_monthly_revenue()
 
 
 retail_pipeline()
